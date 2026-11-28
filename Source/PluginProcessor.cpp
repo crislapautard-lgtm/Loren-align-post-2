@@ -198,8 +198,17 @@ juce::String LorenAlignProcessor::loadFileInto (const juce::File& f, juce::Audio
     int chOut = chIn;
     if (mono && chIn > 1)
     {
+        // Evita cancelar una voz cuando L/R estan en contrafase.
+        double energyL = 0.0, energyR = 0.0;
+        const float* left = tmp.getReadPointer (0);
+        const float* right = tmp.getReadPointer (1);
         for (int i = 0; i < len; ++i)
-            tmp.setSample (0, i, 0.5f * (tmp.getSample (0, i) + tmp.getSample (1, i)));
+        {
+            energyL += (double) left[i] * left[i];
+            energyR += (double) right[i] * right[i];
+        }
+        if (energyR > energyL)
+            std::copy (right, right + len, tmp.getWritePointer (0));
         chOut = 1;
     }
 

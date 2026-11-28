@@ -58,26 +58,28 @@ namespace
 std::vector<float> AlignEngine::mixToMono (const juce::AudioBuffer<float>& b)
 {
     const int n = b.getNumSamples();
-    const int ch = b.getNumChannels();
-    std::vector<float> m ((size_t) n, 0.0f);
+    const int channels = b.getNumChannels();
+    std::vector<float> mono ((size_t) n, 0.0f);
+    if (n <= 0 || channels <= 0)
+        return mono;
 
-    if (ch == 0 || n == 0)
-        return m;
-
-    for (int c = 0; c < ch; ++c)
+    // Elegir el canal con mayor energia evita cancelar voces en contrafase.
+    int bestChannel = 0;
+    double bestEnergy = -1.0;
+    for (int c = 0; c < channels; ++c)
     {
-        const float* r = b.getReadPointer (c);
+        const float* input = b.getReadPointer (c);
+        double energy = 0.0;
         for (int i = 0; i < n; ++i)
-            m[(size_t) i] += r[i];
+            energy += (double) input[i] * (double) input[i];
+        if (energy > bestEnergy)
+        {
+            bestEnergy = energy;
+            bestChannel = c;
+        }
     }
-
-    if (ch > 1)
-    {
-        const float g = 1.0f / (float) ch;
-        for (auto& s : m)
-            s *= g;
-    }
-    return m;
+    std::copy (b.getReadPointer (bestChannel), b.getReadPointer (bestChannel) + n, mono.begin());
+    return mono;
 }
 
 //==============================================================================
@@ -179,114 +181,110 @@ AlignEngine::LagResult AlignEngine::estimateLag (const std::vector<float>& ref, 
                                                  int64_t refStart, int W, int64_t guess, int M,
                                                  double sr, double loHz, double hiHz)
 {
-    LagResult res;
+    LagResult result;
+    if (W < 16 || M < 1 || sr <= 0.0 || ref.empty() || src.empty())
+        return result;
 
     const int need = W + 2 * M;
     int order = 4;
-    while ((1 << order) < need)
+    while ((1 << order) < need && order < 25)
         ++order;
+    if ((1 << order) < need)
+        return result;
+
     const int N = 1 << order;
-
     auto& fft = getFFT (order);
-
-    std::vector<float> A ((size_t) 2 * (size_t) N, 0.0f), B ((size_t) 2 * (size_t) N, 0.0f);
-
+    std::vector<float> A ((size_t) 2 * N, 0.0f), B ((size_t) 2 * N, 0.0f);
     const int64_t refSize = (int64_t) ref.size();
     const int64_t srcSize = (int64_t) src.size();
+    double energyA = 0.0, energyB = 0.0;
 
     for (int t = 0; t < W; ++t)
     {
-        const int64_t idx = refStart + t;
-        if (idx >= 0 && idx < refSize)
+        const int64_t index = refStart + t;
+        if (index >= 0 && index < refSize)
         {
-            const float w = 0.5f - 0.5f * std::cos (2.0f * (float) kPi * ((float) t + 0.5f) / (float) W);
-            A[(size_t) t] = ref[(size_t) idx] * w;
+            const float win = 0.5f - 0.5f * std::cos (2.0f * (float) kPi * ((float) t + 0.5f) / (float) W);
+            const float value = ref[(size_t) index] * win;
+            A[(size_t) t] = value;
+            energyA += (double) value * value;
         }
     }
-
     for (int t = 0; t < need; ++t)
     {
-        const int64_t idx = refStart + guess - M + t;
-        if (idx >= 0 && idx < srcSize)
-            B[(size_t) t] = src[(size_t) idx];
-    }
-
-    fft.performRealOnlyForwardTransform (A.data(), true);
-    fft.performRealOnlyForwardTransform (B.data(), true);
-
-    const int half = N / 2;
-    const int kLo = std::max (1, (int) std::ceil (loHz * N / sr));
-    const int kHi = std::min (half - 1, (int) std::floor (hiHz * N / sr));
-
-    for (int k = 0; k <= half; ++k)
-    {
-        const float ar = A[(size_t) (2 * k)], ai = A[(size_t) (2 * k + 1)];
-        const float br = B[(size_t) (2 * k)], bi = B[(size_t) (2 * k + 1)];
-
-        float re = 0.0f, im = 0.0f;
-
-        if (k >= kLo && k <= kHi)
+        const int64_t index = refStart + guess - M + t;
+        if (index >= 0 && index < srcSize)
         {
-            // conj(A) * B  ->  correlacion r(lag) = sum ref[t] * src[t + lag]
-            re = ar * br + ai * bi;
-            im = ar * bi - ai * br;
-            const float mag = std::sqrt (re * re + im * im) + 1.0e-12f;
-            re /= mag;   // PHAT: solo la fase importa
-            im /= mag;
+            const float value = src[(size_t) index];
+            B[(size_t) t] = value;
+            energyB += (double) value * value;
         }
+    }
+    if (energyA < 1.0e-12 || energyB < 1.0e-12)
+        return result;
 
+    // El modo full-spectrum evita el empaquetado especial DC/Nyquist del
+    // modo non-negative, que antes se estaba interpretando como pares normales.
+    fft.performRealOnlyForwardTransform (A.data(), false);
+    fft.performRealOnlyForwardTransform (B.data(), false);
+
+    const double lowHz = juce::jlimit (0.0, sr * 0.49, loHz);
+    const double highHz = juce::jlimit (lowHz + 1.0, sr * 0.499, hiHz);
+    for (int k = 0; k < N; ++k)
+    {
+        const int folded = std::min (k, N - k);
+        const double hz = (double) folded * sr / (double) N;
+        float re = 0.0f, im = 0.0f;
+        if (hz >= lowHz && hz <= highHz)
+        {
+            const float ar = A[(size_t) (2 * k)], ai = A[(size_t) (2 * k + 1)];
+            const float br = B[(size_t) (2 * k)], bi = B[(size_t) (2 * k + 1)];
+            re = ar * br + ai * bi;
+            im = ar * bi - ai * br; // conj(A) * B
+            const float magnitude = std::sqrt (re * re + im * im);
+            if (magnitude > 1.0e-12f) { re /= magnitude; im /= magnitude; }
+            else { re = 0.0f; im = 0.0f; }
+        }
         A[(size_t) (2 * k)] = re;
         A[(size_t) (2 * k + 1)] = im;
     }
-
-    // el resto del array ya no se usa, pero lo dejamos limpio
-    for (size_t i = (size_t) (2 * half + 2); i < A.size(); ++i)
-        A[i] = 0.0f;
-
     fft.performRealOnlyInverseTransform (A.data());
+    const float inverseGain = 1.0f / fftRoundTripGain();
 
-    const float invGain = 1.0f / fftRoundTripGain();
-
-    // buscar el pico en [0, 2M]
-    int kp = 0;
-    float best = 0.0f;
+    int peakIndex = 0;
+    float peak = 0.0f;
     for (int k = 0; k <= 2 * M && k < N; ++k)
     {
-        const float v = std::abs (A[(size_t) k]) * invGain;
-        if (v > best)
-        {
-            best = v;
-            kp = k;
-        }
+        const float value = std::abs (A[(size_t) k]) * inverseGain;
+        if (value > peak) { peak = value; peakIndex = k; }
     }
+    if (peak <= 1.0e-12f)
+        return result;
 
-    double frac = 0.0;
-    if (kp > 0 && kp < 2 * M && kp + 1 < N)
+    double fractional = 0.0;
+    if (peakIndex > 0 && peakIndex < 2 * M && peakIndex + 1 < N)
     {
-        const double y0 = std::abs (A[(size_t) (kp - 1)]);
-        const double y1 = std::abs (A[(size_t) kp]);
-        const double y2 = std::abs (A[(size_t) (kp + 1)]);
-        const double den = y0 - 2.0 * y1 + y2;
-        if (std::abs (den) > 1.0e-12)
-            frac = juce::jlimit (-0.5, 0.5, 0.5 * (y0 - y2) / den);
+        const double y0 = std::abs (A[(size_t) (peakIndex - 1)]);
+        const double y1 = std::abs (A[(size_t) peakIndex]);
+        const double y2 = std::abs (A[(size_t) (peakIndex + 1)]);
+        const double denominator = y0 - 2.0 * y1 + y2;
+        if (std::abs (denominator) > 1.0e-12)
+            fractional = juce::jlimit (-0.5, 0.5, 0.5 * (y0 - y2) / denominator);
     }
 
-    // confianza: pico frente al nivel medio del resto del rango
-    double sum = 0.0;
-    int cnt = 0;
+    double sideSum = 0.0;
+    int sideCount = 0;
     for (int k = 0; k <= 2 * M && k < N; ++k)
     {
-        if (std::abs (k - kp) <= 3)
-            continue;
-        sum += (double) std::abs (A[(size_t) k]);
-        ++cnt;
+        if (std::abs (k - peakIndex) <= 3) continue;
+        sideSum += std::abs (A[(size_t) k]);
+        ++sideCount;
     }
-    const double mean = cnt > 0 ? sum / cnt : 1.0e-12;
-
-    res.lag = (double) guess + (double) (kp - M) + frac;
-    res.sign = A[(size_t) kp] >= 0.0f ? 1.0f : -1.0f;
-    res.confidence = (float) ((double) std::abs (A[(size_t) kp]) / (mean + 1.0e-12));
-    return res;
+    const double sideMean = sideCount > 0 ? sideSum / (double) sideCount : 1.0e-12;
+    result.lag = (double) guess + (double) (peakIndex - M) + fractional;
+    result.sign = A[(size_t) peakIndex] >= 0.0f ? 1.0f : -1.0f;
+    result.confidence = (float) ((double) std::abs (A[(size_t) peakIndex]) / (sideMean + 1.0e-12));
+    return result;
 }
 
 //==============================================================================
@@ -589,8 +587,8 @@ void AlignEngine::spectralPhasePass (const std::vector<float>& refMono,
             }
         }
 
-        fft.performRealOnlyForwardTransform (fr.data(), true);
-        fft.performRealOnlyForwardTransform (fs.data(), true);
+        fft.performRealOnlyForwardTransform (fr.data(), false);
+        fft.performRealOnlyForwardTransform (fs.data(), false);
 
         for (int k = 0; k < nb; ++k)
         {
@@ -632,14 +630,25 @@ void AlignEngine::spectralPhasePass (const std::vector<float>& refMono,
                     fc[(size_t) i] = x[idx] * window[(size_t) i];
             }
 
-            fft.performRealOnlyForwardTransform (fc.data(), true);
+            fft.performRealOnlyForwardTransform (fc.data(), false);
 
             for (int k = 0; k < nb; ++k)
             {
-                const std::complex<float> v (fc[(size_t) (2 * k)], fc[(size_t) (2 * k + 1)]);
-                const auto y = v * rot[(size_t) k];
-                fc[(size_t) (2 * k)] = y.real();
-                fc[(size_t) (2 * k + 1)] = (k == 0 || k == nb - 1) ? 0.0f : y.imag();
+                const std::complex<float> value (fc[(size_t) (2 * k)], fc[(size_t) (2 * k + 1)]);
+                const auto rotated = value * rot[(size_t) k];
+                const bool edgeBin = (k == 0 || k == N / 2);
+                fc[(size_t) (2 * k)] = rotated.real();
+                fc[(size_t) (2 * k + 1)] = edgeBin ? 0.0f : rotated.imag();
+
+                // Mantener simetria conjugada en el espectro negativo.
+                if (k > 0 && k < N / 2)
+                {
+                    const int mirror = N - k;
+                    const std::complex<float> negative (fc[(size_t) (2 * mirror)], fc[(size_t) (2 * mirror + 1)]);
+                    const auto negativeRotated = negative * std::conj (rot[(size_t) k]);
+                    fc[(size_t) (2 * mirror)] = negativeRotated.real();
+                    fc[(size_t) (2 * mirror + 1)] = negativeRotated.imag();
+                }
             }
 
             fft.performRealOnlyInverseTransform (fc.data());
