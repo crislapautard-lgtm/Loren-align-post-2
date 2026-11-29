@@ -1,61 +1,102 @@
 cmake_minimum_required(VERSION 3.22)
 
-# macOS: binario universal (Apple Silicon + Intel). Debe definirse antes de project().
-if(APPLE)
-    set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Arquitecturas de macOS")
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "Version minima de macOS")
+# Runtime estático: el .exe corre en Windows sin instalar Visual C++ Redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+project(LaPautaStudio VERSION 0.1.0 LANGUAGES C CXX)
+if(WIN32)
+    enable_language(RC)
 endif()
-
-project(LorenAlignPost2 VERSION 1.0.0)
-
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Opcional: ruta al SDK de ASIO de Steinberg (descargado por ti, no se puede redistribuir).
+# Con ASIO activado verás los drivers ASIO de tu tarjeta además de WASAPI y DirectSound.
+set(LAPAUTA_ASIO_SDK "" CACHE PATH "Carpeta del SDK de ASIO (opcional)")
+
+
 include(FetchContent)
-FetchContent_Declare(
-    JUCE
+FetchContent_Declare(JUCE
     GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-    GIT_TAG        8.0.4
-    GIT_SHALLOW    TRUE
-)
+    GIT_TAG 8.0.8
+    GIT_SHALLOW ON)
 FetchContent_MakeAvailable(JUCE)
 
-juce_add_plugin(LorenAlignPost2
-    COMPANY_NAME            "La Pauta Studio"
-    PLUGIN_MANUFACTURER_CODE LaPs
-    PLUGIN_CODE             LAP2
-    FORMATS                 VST3 Standalone
-    PRODUCT_NAME            "Loren Align Post 2"
-    VST3_CATEGORIES         Fx Tools
-    IS_SYNTH                FALSE
-    NEEDS_MIDI_INPUT        FALSE
-    NEEDS_MIDI_OUTPUT       FALSE
-    COPY_PLUGIN_AFTER_BUILD FALSE
-)
+# Busca tu icono: Assets/icon.png, Assets/icon.ico, o cualquier .png/.ico en Assets o en la raiz del repo.
+file(GLOB LAPAUTA_ICON_CANDIDATES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Assets/icon.png" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/icon.ico"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Assets/*.png" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/*.ico"
+    "${CMAKE_CURRENT_SOURCE_DIR}/*.png" "${CMAKE_CURRENT_SOURCE_DIR}/*.ico")
+list(GET LAPAUTA_ICON_CANDIDATES 0 LAPAUTA_ICON)
+if(NOT LAPAUTA_ICON)
+    message(FATAL_ERROR "No se encontro ningun icono (.png o .ico) en Assets ni en la raiz del repositorio.")
+endif()
+message(STATUS "Icono de La Pauta Studio: ${LAPAUTA_ICON}")
 
-target_sources(LorenAlignPost2 PRIVATE
-    Source/AlignEngine.cpp
-    Source/AlignEngine.h
-    Source/PluginProcessor.cpp
-    Source/PluginProcessor.h
-    Source/PluginEditor.cpp
-    Source/PluginEditor.h
-)
+# Un .png lo convierte JUCE solo. Un .ico se incrusta directo con un recurso de Windows (JUCE falla al reconvertir algunos .ico).
+get_filename_component(LAPAUTA_ICON_EXT "${LAPAUTA_ICON}" LAST_EXT)
+string(TOLOWER "${LAPAUTA_ICON_EXT}" LAPAUTA_ICON_EXT)
+set(LAPAUTA_JUCE_ICON_ARGS "")
+if(LAPAUTA_ICON_EXT STREQUAL ".png")
+    set(LAPAUTA_JUCE_ICON_ARGS ICON_BIG "${LAPAUTA_ICON}" ICON_SMALL "${LAPAUTA_ICON}")
+else()
+    file(WRITE "${CMAKE_BINARY_DIR}/lapauta_icon.rc" "1 ICON \"${LAPAUTA_ICON}\"\n")
+endif()
 
-target_compile_definitions(LorenAlignPost2 PUBLIC
+juce_add_gui_app(LaPautaStudio
+    PRODUCT_NAME "La Pauta Studio"
+    COMPANY_NAME "La Pauta"
+    ${LAPAUTA_JUCE_ICON_ARGS}
+    VERSION 0.1.0)
+
+juce_generate_juce_header(LaPautaStudio)
+
+if(NOT LAPAUTA_ICON_EXT STREQUAL ".png")
+    target_sources(LaPautaStudio PRIVATE "${CMAKE_BINARY_DIR}/lapauta_icon.rc")
+endif()
+
+target_sources(LaPautaStudio PRIVATE
+    Source/Main.cpp
+    Source/Mp3Writer.cpp
+    Source/Mp3Writer.h
+    Source/JSFX.h
+    Source/Engine.h
+    Source/Midi.h
+    Source/PianoRoll.h
+    Source/PluginHost.h
+    Source/UI.h)
+
+target_compile_definitions(LaPautaStudio PRIVATE
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
-    JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_USE_MP3AUDIOFORMAT=1
-    JUCE_DISPLAY_SPLASH_SCREEN=0
-)
+    JUCE_PLUGINHOST_VST3=1
+    JUCE_PLUGINHOST_VST=0
+    JUCE_PLUGINHOST_LADSPA=0
+    JUCE_WASAPI=1
+    JUCE_DIRECTSOUND=1
+    JUCE_APPLICATION_NAME_STRING="La Pauta Studio"
+    JUCE_APPLICATION_VERSION_STRING="0.1.0")
 
-target_link_libraries(LorenAlignPost2
+if(LAPAUTA_ASIO_SDK)
+    target_compile_definitions(LaPautaStudio PRIVATE JUCE_ASIO=1)
+    target_include_directories(LaPautaStudio PRIVATE "${LAPAUTA_ASIO_SDK}/common")
+endif()
+
+if(MSVC)
+    target_compile_options(LaPautaStudio PRIVATE /utf-8)
+endif()
+
+if(WIN32)
+    target_link_libraries(LaPautaStudio PRIVATE mfplat mfreadwrite mfuuid ole32)
+endif()
+
+target_link_libraries(LaPautaStudio
     PRIVATE
         juce::juce_audio_utils
+        juce::juce_audio_processors
+        juce::juce_audio_devices
         juce::juce_audio_formats
-        juce::juce_dsp
+        juce::juce_gui_extra
     PUBLIC
         juce::juce_recommended_config_flags
-        juce::juce_recommended_warning_flags
-)
+        juce::juce_recommended_warning_flags)
